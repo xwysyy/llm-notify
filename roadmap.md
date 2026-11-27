@@ -1,88 +1,76 @@
 # llm-notify Roadmap
 
-## v4 Current Direction
+![llm-notify banner](./assets/llm-notify-banner.svg)
 
-`llm-notify` is a presence-gated one-line notifier for Claude Code and Codex CLI.
+## Current Design
 
-The core rule is:
+`llm-notify` sends presence-gated one-line alerts from Claude Code, Codex CLI, and Google Antigravity to a Feishu custom webhook. Routine alerts wait until the user is away, and a completion that the user had time to see is discarded.
 
-```text
-Never disturb a present user.
-Tell an absent user immediately.
-Never resend what the user has already seen.
-```
-
-One deliberate exception: reply reminders (below) bypass the presence gate,
-because their audience is a present-but-busy user and the cost of a missed
-reminder (a full-price cache rebuild) outweighs one extra one-line ping.
-
-v4 intentionally stays small:
-
-- Single Python file, standard library only.
-- Feishu custom webhook only.
-- Hook input is the only data source; no transcript parsing, no git calls.
-  (Exception: reply reminders read `/proc` to verify the claude process is
-  still alive before sending.)
-- Every message is one line: directory basename plus a state word
-  (`完成` / `需确认` / `出错` / `N分钟未回复`). No agent name, no duration,
-  no file list.
-- No long-running daemon: a singleton watcher drains the queue and exits.
-  (Pending reply reminders keep it alive until they fire or cancel, at most
-  `notify.cache_ttl` after the anchor.)
-
-## Implemented v4 Model
+Hooks provide session events. Each message contains the configured keyword and one or more items consisting of the directory basename and a state word (`完成`, `需确认`, `出错`, or `N分钟未回复`). A singleton watcher drains the queue and exits. Future Claude Code reply reminders keep it running until they fire, expire, or are cancelled.
 
 ### Presence Gate
 
-Presence is the freshest of three signals: the latest `UserPromptSubmit` timestamp, `/dev/pts` access times, and Windows `GetLastInputInfo` under WSL. Silence across all signals for `presence.away_threshold` seconds (default 120) counts as away. Unavailable signals degrade to the remaining ones.
+The watcher combines the timestamp of the last human input with `/dev/pts` access times on Linux and WSL2, `GetLastInputInfo` under WSL2, or `HIDIdleTime` on macOS. An unavailable signal drops out. A macOS screen lock detected through `IOConsoleLocked` makes the user immediately away. Otherwise, the most recent activity must be at least `presence.away_threshold` seconds old (120 by default). The macOS and Windows probes are controlled by `presence.system_input`.
 
 ### Decision Table
 
-| Event | Behavior |
-|:------|:---------|
-| Stop, prompt explicitly asked to notify | send now |
-| Stop, elapsed >= `min_elapsed` | enqueue `完成` |
-| Stop, elapsed < `min_elapsed` | silent |
-| Notification: `permission_prompt` / `elicitation_dialog` | enqueue `需确认`, one per session, cooldown after send |
-| Notification: `idle_prompt` and others | ignore |
-| StopFailure | enqueue `出错`, same cooldown |
-| PostToolUse / PostToolUseFailure | refresh activity, cancel stale `需确认` entries |
-| Stop / intervention (claude only) | (re)schedule `notify.reply_reminders` tiers anchored at the event |
-| SessionEnd (claude only) | mark session closed, cancel all of its queued entries |
+| Client | Event or condition | Behavior |
+|:-------|:-------------------|:---------|
+| All | New user prompt | Record input, cancel pending entries for the session, and start a turn |
+| All | Tool activity after an intervention | Refresh session activity and cancel stale interventions |
+| All | Normal Stop with an explicit notification request in the prompt | Send `完成` immediately |
+| All | Normal Stop after at least `notify.min_elapsed` seconds | Queue `完成` |
+| All | Short normal Stop | Skip the completion alert |
+| Claude Code | Stop with in-flight `background_tasks` | Keep the current turn active |
+| Claude Code | Permission, elicitation, agent input, or stale quota recovery notification | Queue `需确认` |
+| Claude Code | `quota_auto_resume_disabled` notification or `StopFailure` | Queue `出错` |
+| Claude Code | Normal Stop or an intervention | Schedule the Claude Code reply reminders |
+| Claude Code and Codex CLI | `SessionEnd` | Close the session and cancel its queued entries |
+| Codex CLI | `PermissionRequest` or `PreToolUse` for `request_user_input` | Queue `需确认` |
+| Codex CLI | `Interrupt` | Record input, clear the turn, and cancel pending alerts |
+| Antigravity | Later `PreInvocation` with an active turn | Refresh activity and clear stale interventions while keeping the turn start time |
+| Antigravity | `PreToolUse` for `ask_question` or `ask_permission` | Queue `需确认` and always respond with `{"decision": "allow"}` |
+| Antigravity | Stop with `fullyIdle: false` | Keep the current turn active |
+| Antigravity | Final Stop after user cancellation | Record input, clear the turn, and cancel pending alerts |
+| Antigravity | Final Stop with an error | Clear the turn and queue `出错` |
+
+`llm-notify install` generates the appropriate JSON for each client. Claude Code uses `~/.claude/settings.json`. Codex CLI uses `~/.codex/hooks.json` and requires reviewing and trusting hooks through `/hooks`. Antigravity uses a named group in `~/.gemini/config/hooks.json` or `.agents/hooks.json`. Its tool events use matcher groups, and its invocation and stop events use flat handler arrays.
 
 ### Delivery
 
-Hooks never send; the singleton watcher is the sole sender. While the user is present it drops completions older than `notify.seen_grace` (the user watched the result). Once the user is away it waits `notify.debounce` seconds to coalesce stragglers, then sends all live entries as one single-line message, identical parts collapsed.
+Hooks record activity and queue alerts, with an immediate send on normal Stop when the prompt explicitly asked to be notified. While the user is present, the watcher drops completions older than `notify.seen_grace`. When the user is away, the watcher coalesces alerts using `notify.debounce` and sends the pending entries in one line with identical items collapsed.
 
 ### Reply Reminders (cache expiry)
 
-Claude Code's prompt cache expires `notify.cache_ttl` (default 3600s) after the
-last model activity; replying later reprocesses the whole context at full
-price. When a claude session stops or gets stuck on a confirmation, llm-notify
-schedules one reminder per `notify.reply_reminders` tier (default 25, 35, 45,
-and 55 minutes), anchored at that event. Codex sessions are excluded by design
-(cost profile does not justify it).
+Only Claude Code schedules reply reminders. When it stops or waits for input,
+llm-notify schedules one reminder per `notify.reply_reminders` tier (25, 35,
+45, and 55 minutes by default) so the user can reply before the
+`notify.cache_ttl` window closes (3600 seconds by default).
 
 A reminder is cancelled if, before it fires, the session sees a new prompt or
-tool activity, a `SessionEnd` hook marks it closed (`/exit`, Ctrl+D, `/clear`,
-logout, resume), or the claude process recorded at prompt time is gone. The
-process check walks `/proc/<pid>` with a start-time comparison to defeat pid
-reuse; it exists because SessionEnd never fires when the terminal is killed
-outright. If the pid was never captured (no `/proc`, unexpected process tree),
-the check degrades to "assume alive" rather than suppressing reminders.
+tool activity, a `SessionEnd` hook marks it closed, or the Claude process
+recorded at prompt time is gone. The process check walks the ancestors with
+`ps` on macOS or `/proc/<pid>` on Linux and WSL2. It compares the PID and start
+time to detect PID reuse and handles process exits that skip `SessionEnd`. When
+the process cannot be identified at prompt time, reminder eligibility depends
+on session activity and closure.
 
-Due reminders are the only messages sent while the user is present. Each
-carries a fingerprint (`last_sent_reminder_at`) so a crash between send and
-dequeue cannot double-send.
+Due reminders bypass the presence gate. The watcher records the last sent
+reminder timestamp in the session so it can discard an entry already recorded
+as sent.
 
 ### Duplicate Suppression
 
 - A new prompt in a session cancels its queued entries; tool activity cancels queued interventions.
-- Each turn carries a fingerprint (session plus start time); a sent turn is recorded in session state and never sent again, even if a stale queue entry reappears.
-- A send timeout counts as delivered and is not retried; only failures that certainly never delivered (connection errors) retry once. An ambiguous network hiccup can lose one alert but never double it.
+- Session state records the start time of the last turn whose completion was sent so the watcher can discard a stale completion entry.
+- A send timeout counts as delivered because the webhook may already have received it. Connection errors can be retried.
 - Entries expire unsent after `notify.queue_ttl`.
 
 Every decision is appended to `state/log.jsonl`, and `llm-notify status` shows presence readings, the queue, the watcher state, and recent decisions.
+
+### Project Structure
+
+The executable root launcher delegates to the `llm_notify/` package. `cli.py` implements the public commands, `adapters.py` handles the hook protocols, and `engine.py` applies events to local state. `watcher.py` checks queued entries and coordinates delivery, `presence.py` handles platform probes, and `config.py`, `state.py`, and `feishu.py` handle configuration, persistence, and the webhook. The package uses Python 3.8 or newer and the standard library.
 
 ## Not Planned
 

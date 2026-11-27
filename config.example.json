@@ -4,7 +4,7 @@
   "keyword": "[AI通知]",
   "presence": {
     "away_threshold": 120,
-    "windows_input": true
+    "system_input": true
   },
   "notify": {
     "min_elapsed": 45,
